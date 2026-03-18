@@ -1,0 +1,913 @@
+{
+  "name": "General",
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "// N8n Code Node: Извлечение текста из .docx с сохранением нумерации\n// Зависимости: только jszip (встроен в n8n)\n// Входные данные: бинарный файл .docx в поле 'file_b'\n// Результат: { text: \"...\" }\n\nconst JSZip = require('jszip');\n\nconst buf = await this.helpers.getBinaryDataBuffer(0, 'file_b'); // ← имя поля\nconst zip = await JSZip.loadAsync(buf);\n\nconst docXml  = await zip.file('word/document.xml').async('string');\nconst numXml  = zip.file('word/numbering.xml')  ? await zip.file('word/numbering.xml').async('string')  : null;\nconst stylesXml = zip.file('word/styles.xml')   ? await zip.file('word/styles.xml').async('string')     : null;\n\n// ─── ПАРСИНГ STYLES.XML: стиль → numId + ilvl ────────────────────────────────\n// Нумерация подпунктов (2.1, 3.1) задаётся через стиль абзаца, а не через numPr в параграфе.\n// Поэтому читаем styles.xml и строим карту стилей.\n\nconst styleNumMap = {}; // styleId -> { numId, ilvl }\n\nif (stylesXml) {\n  const styleBlocks = [...stylesXml.matchAll(/<w:style\\b([^>]*)>([\\s\\S]*?)<\\/w:style>/g)];\n  for (const [, attrs, inner] of styleBlocks) {\n    const sidM = attrs.match(/w:styleId=\"([^\"]+)\"/);\n    if (!sidM) continue;\n    const numPrM = inner.match(/<w:numPr>([\\s\\S]*?)<\\/w:numPr>/);\n    if (!numPrM) continue;\n    const nidM  = numPrM[1].match(/<w:numId[^>]+w:val=\"([^\"]+)\"/);\n    const ilvlM = numPrM[1].match(/<w:ilvl[^>]+w:val=\"([^\"]+)\"/);\n    if (nidM && ilvlM) {\n      styleNumMap[sidM[1]] = { numId: nidM[1], ilvl: parseInt(ilvlM[1]) };\n    }\n  }\n}\n\n// ─── ПАРСИНГ NUMBERING.XML ────────────────────────────────────────────────────\n\n// abstractNumId -> { ilvl -> { fmt, lvlText, start } }\nconst abstractMap = {};\n\n// numId -> { abstract: abstractNumId, overrides: { ilvl -> start } }\nconst numIdMap = {};\n\nif (numXml) {\n  // abstractNum блоки\n  for (const [, anId, body] of numXml.matchAll(/<w:abstractNum\\b[^>]*w:abstractNumId=\"(\\d+)\"[^>]*>([\\s\\S]*?)<\\/w:abstractNum>/g)) {\n    const levels = {};\n    for (const [, ilvlStr, lb] of body.matchAll(/<w:lvl\\b[^>]*w:ilvl=\"(\\d+)\"[^>]*>([\\s\\S]*?)<\\/w:lvl>/g)) {\n      const ilvl = parseInt(ilvlStr);\n      const fmtM  = lb.match(/<w:numFmt[^>]+w:val=\"([^\"]+)\"/);\n      const txtM  = lb.match(/<w:lvlText[^>]+w:val=\"([^\"]*)\"/);\n      const stM   = lb.match(/<w:start[^>]+w:val=\"([^\"]+)\"/);\n      levels[ilvl] = {\n        fmt:     fmtM  ? fmtM[1]          : 'decimal',\n        lvlText: txtM  ? (txtM[1] || '')   : '',\n        start:   stM   ? parseInt(stM[1])  : 1,\n      };\n    }\n    abstractMap[anId] = levels;\n  }\n\n  // num блоки\n  for (const [, nId, body] of numXml.matchAll(/<w:num\\b[^>]*w:numId=\"(\\d+)\"[^>]*>([\\s\\S]*?)<\\/w:num>/g)) {\n    const refM = body.match(/<w:abstractNumId[^>]+w:val=\"([^\"]+)\"/);\n    const overrides = {};\n    for (const [, olvlStr, ob] of body.matchAll(/<w:lvlOverride\\b[^>]*w:ilvl=\"(\\d+)\"[^>]*>([\\s\\S]*?)<\\/w:lvlOverride>/g)) {\n      const sv = ob.match(/<w:startOverride[^>]+w:val=\"([^\"]+)\"/);\n      if (sv) overrides[parseInt(olvlStr)] = parseInt(sv[1]);\n    }\n    if (refM) numIdMap[nId] = { abstract: refM[1], overrides };\n  }\n}\n\n// ─── ФОРМАТИРОВАНИЕ НОМЕРА ────────────────────────────────────────────────────\n\nfunction formatNum(fmt, n) {\n  if (fmt === 'decimal')      return String(n);\n  if (fmt === 'lowerLetter')  return String.fromCharCode(96 + n);\n  if (fmt === 'upperLetter')  return String.fromCharCode(64 + n);\n  if (fmt === 'lowerRoman' || fmt === 'upperRoman') {\n    const vals = [[10,'x'],[9,'ix'],[5,'v'],[4,'iv'],[1,'i']];\n    let res = '', v = n;\n    for (const [num, rom] of vals) while (v >= num) { res += rom; v -= num; }\n    return fmt === 'upperRoman' ? res.toUpperCase() : res;\n  }\n  if (fmt === 'bullet') return '•';\n  return String(n);\n}\n\n// КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ: счётчики хранятся по (abstractNumId, ilvl), а не по (numId, ilvl).\n// Разные numId могут ссылаться на один abstractNumId — тогда их счётчики общие.\n// Именно так Word отображает \"2.1\" для секции 2 и подпункта: они разные numId, но один abstract.\nconst counters = {}; // `${abstractId}_${ilvl}` -> текущее значение\n\nfunction getListPrefix(numId, ilvl) {\n  if (!numId || numId === '0' || !numIdMap[numId]) return '';\n  const info     = numIdMap[numId];\n  const abstractId = info.abstract;\n  const levels   = abstractMap[abstractId] || {};\n\n  // Сбрасываем уровни глубже текущего в рамках этого abstract\n  for (const key of Object.keys(counters)) {\n    const [kid, klvl] = key.split('_');\n    if (kid === abstractId && parseInt(klvl) > ilvl) delete counters[key];\n  }\n\n  const key = `${abstractId}_${ilvl}`;\n  if (counters[key] === undefined) {\n    const startOv = (info.overrides || {})[ilvl];\n    counters[key] = startOv !== undefined ? startOv : (levels[ilvl]?.start ?? 1);\n  } else {\n    counters[key]++;\n  }\n\n  const lvlInfo = levels[ilvl] || {};\n  let text = lvlInfo.lvlText || `%${ilvl + 1}.`;\n\n  // Подставляем %N → отформатированный номер\n  for (let l = 0; l <= ilvl; l++) {\n    const cnt = counters[`${abstractId}_${l}`] ?? 1;\n    text = text.replace(`%${l + 1}`, formatNum((levels[l] || {}).fmt || 'decimal', cnt));\n  }\n\n  return text + ' ';\n}\n\n// ─── ИЗВЛЕЧЕНИЕ ТЕКСТА ────────────────────────────────────────────────────────\n\nconst bodyM = docXml.match(/<w:body>([\\s\\S]*?)<\\/w:body>/);\nconst bodyXml = bodyM ? bodyM[1] : docXml;\n\nconst lines = [];\n\nfor (const [, paraInner] of bodyXml.matchAll(/<w:p[ >]([\\s\\S]*?)<\\/w:p>/g)) {\n  // Стиль абзаца\n  const pStyleM = paraInner.match(/<w:pStyle[^>]+w:val=\"([^\"]+)\"/);\n  const pStyle  = pStyleM ? pStyleM[1] : null;\n\n  // numPr прямо в параграфе (переопределяет стиль)\n  let numId = null, ilvl = 0;\n  const numPrM = paraInner.match(/<w:numPr>([\\s\\S]*?)<\\/w:numPr>/);\n  if (numPrM) {\n    const nidM  = numPrM[1].match(/<w:numId[^>]+w:val=\"([^\"]+)\"/);\n    const ilvlM = numPrM[1].match(/<w:ilvl[^>]+w:val=\"([^\"]+)\"/);\n    if (nidM)  numId = nidM[1];\n    if (ilvlM) ilvl  = parseInt(ilvlM[1]);\n  }\n\n  if (numId === '0') {\n    // явное обнуление нумерации в параграфе\n    numId = null;\n  } else if (numId === null && pStyle && styleNumMap[pStyle]) {\n    // нумерация унаследована из стиля абзаца\n    numId = styleNumMap[pStyle].numId;\n    ilvl  = styleNumMap[pStyle].ilvl;\n  }\n\n  // Текст из всех <w:t>\n  const texts = [...paraInner.matchAll(/<w:t[^>]*>([^<]*)<\\/w:t>/g)].map(m => m[1]);\n  const text  = texts.join('').trim();\n\n  if (text) {\n    lines.push(getListPrefix(numId, ilvl) + text);\n  } else {\n    lines.push('');\n  }\n}\n\n// ─── ФИНАЛЬНАЯ ОЧИСТКА ────────────────────────────────────────────────────────\n\nlet result = lines.join('\\n');\nresult = result\n  .replace(/\\r\\n/g, '\\n')\n  .replace(/\\r/g, '\\n')\n  .replace(/\\u00A0/g, ' ')\n  .replace(/[\\u200B-\\u200D\\uFEFF]/g, '')\n  .replace(/[ \\t]+\\n/g, '\\n')\n  .replace(/\\n{3,}/g, '\\n\\n')\n  .replace(/[ \\t]{2,}/g, ' ')\n  .trim();\n\nreturn [{ json: { text: result } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -80,
+        -240
+      ],
+      "id": "d906b28b-23fc-4fd3-b1f3-5449040ec277",
+      "name": "Извлечение текста из док"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=КОНТЕКСТ:\nТы — корпоративный аналитик по документам. Твоя задача — извлечь из текста договора ТОЛЬКО уже ЗАПОЛНЕННУЮ конфиденциальную информацию (PII/Company data). Работаешь строго по тексту, без домыслов.\n\nЧТО СЧИТАТЬ КОНФИДЕНЦИАЛЬНЫМ (ИСКАТЬ И ВЫПИСЫВАТЬ):\n1) Названия компаний и полные юр. наименования\n2) Реквизиты организации: ИНН/КПП/ОГРН, рег. номера, адреса, банковские реквизиты (р/с, к/с, БИК), e-mail/телефон, сайты\n3) ФИО людей, должности, подписи, имена представителей/контактных лиц\n4) Паспортные/ID данные, даты рождения (если есть), гражданство (если указано), адреса проживания\n5) Любые идентификаторы: номера договоров/сделок/счетов, клиентские номера, IBAN/SWIFT и т.п. (если явно указаны)\n6) Персональные контакты: личные телефоны, почты, мессенджеры\n\nПРАВИЛА (КРИТИЧНО):\n- НЕ придумывай и НЕ восстанавливай скрытое. Только то, что явно написано в тексте.\n- НЕ включай незаполненные шаблоны/поля: «ООО ____», «ФИО: ____», «____@____», FORMTEXT, «_____», пустые реквизиты.\n- Если один и тот же элемент повторяется — выводи ОДИН раз, но в поле quote укажи наиболее показательный фрагмент (до 25 слов).\n- Сохраняй написание как в документе (регистр, кавычки, сокращения).\n- Если нет ни одного заполненного элемента — верни пустой список items и корректную summary.\n\nАЛГОРИТМ:\n1) Пройди по тексту и выдели все заполненные PII/Company data элементы из списка выше.\n2) Для каждого элемента определи type (см. ниже).\n3) Определи section_ref: если в тексте есть явные метки (Раздел, Пункт, №, статья) — укажи их; иначе \"no_section\".\n4) Подготовь quote: короткая цитата до 25 слов, где элемент встречается.\n5) Сформируй итоговый JSON строго по схеме.\nВерни ТОЛЬКО валидный JSON, без текста вокруг, ответ должен заканчиваться }.\n\nchunk_id: {{$json.chunk_id}}\nchar_range: {{$json.char_start}}-{{$json.char_end}}\n\nТЕКСТ ФРАГМЕНТА:\n{{$json.text_chunk}}\n\n<output_format>\nФОРМАТ ВЫХОДА (СТРОГО JSON, без рассуждений и размышлений, без пояснений/markdown/текста до или после):\nФОРМАТ:\n{\n  \"chunk_id\": {{$json.chunk_id}},\n  \"items\": [\n    {\n      \"type\": \"company_name|org_requisite|person_name|person_role|contact|address|bank_details|id_number|contract_identifier|other\",\n      \"value\": \"точное значение из текста\",\n      \"section_ref\": \"если нет — no_section\",\n      \"quote\": \"цитата до 25 слов\"\n    }\n  ]\n}\n</output_format>",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3,
+      "position": [
+        144,
+        -48
+      ],
+      "id": "056d89f1-8331-4239-9c75-29c5dc3a51f0",
+      "name": "AI Agent"
+    },
+    {
+      "parameters": {
+        "model": "qwen2.5:7b-instruct",
+        "options": {
+          "temperature": 0,
+          "topP": 1
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        112,
+        128
+      ],
+      "id": "70e49b34-4f5b-47b0-8c4d-92eeeb73eda4",
+      "name": "Ollama Chat Model2",
+      "credentials": {
+        "ollamaApi": {
+          "id": "8kTsW7AvBWN9X0Xf",
+          "name": "Ollama account Template"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const inputs = $input.all().map(x => x.json);\nconst map = new Map();\n\nfor (const r of inputs) {\n  const items = Array.isArray(r.items) ? r.items : [];\n  for (const it of items) {\n    if (!it || !it.type || !it.value) continue;\n    const key = `${it.type}|||${it.value}`;\n    if (!map.has(key)) map.set(key, it);\n  }\n}\n\nconst merged = Array.from(map.values());\n\nconst types = [\n  \"company_name\",\"org_requisite\",\"person_name\",\"contact\",\"address\",\n  \"bank_details\",\"id_number\",\"contract_identifier\",\"other\"\n];\nconst types_count = Object.fromEntries(types.map(t => [t, 0]));\n\nfor (const it of merged) {\n  if (types_count[it.type] !== undefined) types_count[it.type] += 1;\n  else types_count.other += 1;\n}\n\nreturn [{\n  json: {\n    items: merged,\n    summary: {\n      total_items: merged.length,\n      types_count\n    }\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        -48
+      ],
+      "id": "0894078b-9784-41a9-8c44-3afb01cd55e4",
+      "name": "Merge + Summary"
+    },
+    {
+      "parameters": {
+        "jsCode": "function extractFirstJsonObject(s) {\n  const start = s.indexOf(\"{\");\n  if (start === -1) return null;\n\n  let depth = 0;\n  let inStr = false;\n  let esc = false;\n\n  for (let i = start; i < s.length; i++) {\n    const ch = s[i];\n\n    if (inStr) {\n      if (esc) esc = false;\n      else if (ch === \"\\\\\") esc = true;\n      else if (ch === '\"') inStr = false;\n      continue;\n    } else {\n      if (ch === '\"') { inStr = true; continue; }\n      if (ch === \"{\") depth++;\n      if (ch === \"}\") depth--;\n      if (depth === 0) return s.slice(start, i + 1);\n    }\n  }\n  return null;\n}\n\nconst inputs = $input.all();\n\nreturn inputs.map((item, idx) => {\n  const raw = (\n    item.json.output ||\n    item.json.response ||\n    item.json.text ||\n    item.json.result ||\n    \"\"\n  ).toString();\n\n  const jsonStr = extractFirstJsonObject(raw);\n\n  if (!jsonStr) {\n    return { json: { ok: false, chunk_id: item.json.chunk_id ?? (idx + 1), error: \"No JSON found\", raw: raw.slice(0, 400) } };\n  }\n\n  try {\n    const parsed = JSON.parse(jsonStr);\n    return { json: { ok: true, chunk_id: parsed.chunk_id ?? item.json.chunk_id ?? (idx + 1), items: parsed.items ?? [] } };\n  } catch (e) {\n    return { json: { ok: false, chunk_id: item.json.chunk_id ?? (idx + 1), error: \"JSON.parse failed\", jsonStr: jsonStr.slice(0, 400) } };\n  }\n});\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        400,
+        -48
+      ],
+      "id": "f2a6ecde-0bf2-4b44-8349-29ab507fdd82",
+      "name": "Safe JSON Parse"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=вот мой текущий промт, подкорректируй его с учетом что теперь есть чанки\nРОЛЬ:\nТы — ассистент по деперсонализации документов.\n\nЗАДАЧА:\nПо списку уникальных конфиденциальных значений (items) сгенерировать псевдоданные для каждого значения.\nНужно вернуть JSON с заменами.\n\nПРАВИЛА:\n- Верни ТОЛЬКО валидный JSON. Никакого текста вокруг.\n- Для каждого items[i] создай replacement:\n  {\"type\": \"<тот же type>\", \"from\": \"<оригинал>\", \"to\": \"<псевдо>\"}\n- Псевдо должно быть реалистичным и подходить по смыслу и формату:\n  * person_name -> другое ФИО\n  * company_name -> другое юр. лицо (если есть ООО/АО/ПАО — сохрани форму)\n  * email -> валидный email\n  * phone -> валидный телефон\n  * inn/kpp/ogrn/bik/rs/ks и т.п. -> только цифры и та же длина\n  * swift/iban -> строка похожего формата\n  * contract_identifier -> другой номер/идентификатор похожего вида\n- НЕ используй исходные данные в \"to\" (должно быть сильно отличающееся значение).\n- Одинаковые \"from\" должны иметь одинаковый \"to\" (но список уже уникальный — просто не дублируй).\n\nВХОДНЫЕ ДАННЫЕ (JSON):\n{{ JSON.stringify($json.item) }}\n\nВЫХОД (СТРОГО JSON):\n{\n  \"replacements\": [\n    {\"type\":\"...\", \"from\":\"...\", \"to\":\"...\"}\n  ]\n}\nВАЖНО:\n- Не пиши объяснений.\n- Не пиши примеров.\n- Не используй троеточия \"...\".\n- Не используй ```json``` блоки.\n- Ответ должен быть РОВНО одним JSON-объектом: начинается с { и заканчивается }.\n\n\nФОРМАТ ответа (СТРОГО JSON, без рассуждений и размышлений, без пояснений/markdown/текста до или после)",
+        "hasOutputParser": true,
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3,
+      "position": [
+        848,
+        -48
+      ],
+      "id": "e3c234d6-77ab-40ff-8218-2ed6ec7ef454",
+      "name": "AI Agent1"
+    },
+    {
+      "parameters": {
+        "model": "qwen2.5:7b-instruct",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOllama",
+      "typeVersion": 1,
+      "position": [
+        816,
+        128
+      ],
+      "id": "206eb8b3-5707-4bda-9ad9-2314bc148062",
+      "name": "Ollama Chat Model",
+      "credentials": {
+        "ollamaApi": {
+          "id": "8kTsW7AvBWN9X0Xf",
+          "name": "Ollama account Template"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "function extractFirstJsonObject(s) {\n  const start = s.indexOf(\"{\");\n  if (start === -1) return null;\n\n  let depth = 0, inStr = false, esc = false;\n\n  for (let i = start; i < s.length; i++) {\n    const ch = s[i];\n\n    if (inStr) {\n      if (esc) esc = false;\n      else if (ch === \"\\\\\") esc = true;\n      else if (ch === '\"') inStr = false;\n      continue;\n    } else {\n      if (ch === '\"') { inStr = true; continue; }\n      if (ch === \"{\") depth++;\n      if (ch === \"}\") depth--;\n      if (depth === 0) return s.slice(start, i + 1);\n    }\n  }\n  return null;\n}\n\nconst inputs = $input.all();\n\nreturn inputs.map((item, idx) => {\n  const raw = (\n    item.json.output ||\n    item.json.response ||\n    item.json.text ||\n    item.json.result ||\n    \"\"\n  ).toString();\n\n  const jsonStr = extractFirstJsonObject(raw);\n\n  if (!jsonStr) {\n    return { json: { ok: false, error: \"No JSON found\", raw: raw.slice(0, 400) } };\n  }\n\n  try {\n    const parsed = JSON.parse(jsonStr);\n\n    // ✅ поддержка двух форматов: items (PII) и replacements (псевдо)\n    if (Array.isArray(parsed.replacements)) {\n      return { json: { ok: true, replacements: parsed.replacements } };\n    }\n\n    if (Array.isArray(parsed.items)) {\n      return { json: { ok: true, items: parsed.items, chunk_id: parsed.chunk_id ?? item.json.chunk_id ?? (idx + 1) } };\n    }\n\n    return { json: { ok: false, error: \"JSON has no items/replacements\", parsed_keys: Object.keys(parsed) } };\n\n  } catch (e) {\n    return { json: { ok: false, error: \"JSON.parse failed\", jsonStr: jsonStr.slice(0, 400) } };\n  }\n});\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1104,
+        -48
+      ],
+      "id": "92da8244-8a2c-4713-a8cd-1de976c7f370",
+      "name": "Safe JSON Parse1"
+    },
+    {
+      "parameters": {
+        "content": "Создание псевдо-значения",
+        "height": 400,
+        "width": 384
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [
+        1344,
+        -208
+      ],
+      "typeVersion": 1,
+      "id": "7f444b72-471d-49e9-bbde-e4f9d87aff48",
+      "name": "Sticky Note"
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n Function/Code node\nconst input0 = $input.first().json;\n\n// поддержка двух вариантов: items на верхнем уровне или массив с {items:...}\nlet items = [];\nif (Array.isArray(input0)) {\n  items = input0.flatMap(x => x.items || []);\n} else {\n  items = input0.items || [];\n}\n\nitems = items.filter(x => x && x.type && x.value);\n\n// каждый chunk = 1 item\nconst total = items.length;\n\nreturn items.map((it, i) => ({\n  json: {\n    chunk_id: i + 1,\n    total_chunks: total,\n    item: {\n      type: String(it.type).trim(),\n      value: String(it.value).trim(),\n      section_ref: (it.section_ref ?? \"no_section\").toString(),\n      quote: (it.quote ?? \"\").toString(),\n    },\n    items_json: JSON.stringify({ // ✅ (одна строка) только item для промпта\n      type: String(it.type).trim(),\n      value: String(it.value).trim(),\n      section_ref: (it.section_ref ?? \"no_section\").toString(),\n      quote: (it.quote ?? \"\").toString(),\n    })\n  }\n}));\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        704,
+        -48
+      ],
+      "id": "59bf3839-8531-44d6-a5fc-3561f2e55c67",
+      "name": "Chunker2"
+    },
+    {
+      "parameters": {
+        "jsCode": "const text = ($input.first().json.text || \"\").toString();\n\nconst CHUNK_SIZE = 3000;   // можно потом подкрутить\nconst OVERLAP = 200;\n\nfunction splitIntoChunks(t, chunkSize, overlap) {\n  const chunks = [];\n  let start = 0;\n\n  while (start < t.length) {\n    let end = Math.min(t.length, start + chunkSize);\n\n    // стараемся резать по переводу строки\n    const nl = t.lastIndexOf(\"\\n\", end);\n    if (nl > start + Math.floor(chunkSize * 0.6)) end = nl;\n\n    const chunk = t.slice(start, end);\n    chunks.push({ chunk, start, end });\n\n    if (end === t.length) break;\n    start = Math.max(0, end - overlap);\n  }\n  return chunks;\n}\n\nconst parts = splitIntoChunks(text, CHUNK_SIZE, OVERLAP);\n\nreturn parts.map((p, i) => ({\n  json: {\n    chunk_id: i + 1,\n    char_start: p.start,\n    char_end: p.end,\n    text_chunk: p.chunk\n  }\n}));"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        0,
+        -48
+      ],
+      "id": "365158f6-5989-4947-b541-56523ab57610",
+      "name": "Chunker1"
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n Code/Function: Apply Replacements\nconst items = $input.all();\n\n// 1) берем текст (после Merge у тебя он обычно в первом item)\nconst text = String(items[0]?.json?.text ?? items[0]?.json?.doc_text ?? \"\");\n\n// 2) собираем все замены из всех items\nlet reps = items\n  .flatMap(x => x.json?.replacements ?? [])\n  .filter(r => r && r.from != null && r.to != null)\n  .map(r => ({ from: String(r.from), to: String(r.to) }));\n\n// защита: длинные from раньше коротких\nreps.sort((a, b) => b.from.length - a.from.length);\n\n// helpers\nconst escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\\]\\\\]/g, \"\\\\$&\");\nconst makeWsFlexible = (s) => escapeRegExp(s).replace(/\\s+/g, \"\\\\s+\");\n\n// 3) применяем замены (регистронезависимо + \\s+ вместо пробелов)\nlet out = text;\nlet replaced_total = 0;\n\nfor (const r of reps) {\n  const re = new RegExp(makeWsFlexible(r.from), \"giu\"); // g=all, i=ignore case, u=unicode\n  const before = out;\n  out = out.replace(re, () => {\n    replaced_total++;\n    return r.to;\n  });\n\n  // (опционально) если вообще не нашлось совпадений — можно потом вывести список \"miss\"\n}\n\n// 4) результат\nreturn [{\n  json: {\n    doc_text_pseudo: out,\n    replacements_count: reps.length,\n    replaced_total\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1360,
+        -160
+      ],
+      "id": "6f94e212-ce13-45c5-99d0-52cd7917f0bc",
+      "name": "Code / Function “Apply Replacements”"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        1232,
+        -224
+      ],
+      "id": "63a50775-5ab5-4952-9474-df53e0d2c832",
+      "name": "Merge"
+    },
+    {
+      "parameters": {
+        "operation": "toText",
+        "sourceProperty": "=doc_text_pseudo",
+        "binaryPropertyName": "file",
+        "options": {
+          "fileName": "FILE_B.txt"
+        }
+      },
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.1,
+      "position": [
+        1504,
+        -64
+      ],
+      "id": "6efc403e-e84f-4a21-9390-b5b82880483d",
+      "name": "Convert to File"
+    },
+    {
+      "parameters": {
+        "resource": "file",
+        "binaryPropertyName": "file",
+        "options": {
+          "purpose": "user_data"
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2.1,
+      "position": [
+        688,
+        256
+      ],
+      "id": "62a41db7-443e-4a3e-b730-a3c66e0829f3",
+      "name": "Upload FILE_A",
+      "credentials": {
+        "openAiApi": {
+          "id": "WtNObOEeDql2LB24",
+          "name": "OpenAi Попцова"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "file",
+        "binaryPropertyName": "file",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2.1,
+      "position": [
+        1616,
+        64
+      ],
+      "id": "a8a2e7d0-6343-4462-a5ae-f7370619cfd4",
+      "name": "Upload FILE_B",
+      "credentials": {
+        "openAiApi": {
+          "id": "WtNObOEeDql2LB24",
+          "name": "OpenAi Попцова"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "toJson",
+        "binaryPropertyName": "=topics_file",
+        "options": {
+          "fileName": "TOPICS_JSON.json"
+        }
+      },
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.1,
+      "position": [
+        1088,
+        400
+      ],
+      "id": "fe00dbcd-99e1-457c-81ac-645fd9fdc138",
+      "name": "Convert to File1"
+    },
+    {
+      "parameters": {
+        "jsCode": "let tj = $json.topics_json;\nif (typeof tj === 'string') tj = JSON.parse(tj);\n\nreturn [{\n  json: {\n    topics_json_text: JSON.stringify(tj, null, 2)\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        528,
+        400
+      ],
+      "id": "21a8026b-c0f5-4811-820a-98b7ebb4a61d",
+      "name": "Code in JavaScript1"
+    },
+    {
+      "parameters": {
+        "numberInputs": 3
+      },
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        1744,
+        240
+      ],
+      "id": "1f65b3a7-363c-4343-ad38-9d79dddc48e9",
+      "name": "Merge1"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "54be4a1d-0839-4128-8147-a7734fc68629",
+              "name": "topics_json",
+              "value": "{\n  \"ГС FX\": [\n    {\n      \"topic\": \"Порядок заключения сделок/общие условия заключения и проведения сделок\",\n      \"departments\": [\"Backoffice\", \"Middleoffice\", \"business\"]\n    },\n    {\n      \"topic\": \"Способ отправки подтверждения\",\n      \"departments\": [\"Backoffice\", \"Middleoffice\", \"business\"]\n    },\n    {\n      \"topic\": \"Сроки обмена подтверждениями\",\n      \"departments\": [\"Backoffice\", \"Middleoffice\", \"business\"]\n    },\n    {\n      \"topic\": \"Сроки обмена подтверждениями для сделок неттинга\",\n      \"departments\": [\"Backoffice\", \"Middleoffice\", \"business\"]\n    },\n    {\n      \"topic\": \"Порядок вступления соглашения в силу\",\n      \"departments\": [\"Legal\"]\n    },\n    {\n      \"topic\": \"Дата валютирования (определение)\",\n      \"departments\": [\"Backoffice\", \"Middleoffice\", \"business\"]\n    },\n    {\n      \"topic\": \"Дата прекращения (определение)\",\n      \"departments\": [\"Backoffice\", \"Middleoffice\", \"business\"]\n    },\n    {\n      \"topic\": \"Просрочка\",\n      \"departments\": [\"Backoffice\", \"Middleoffice\", \"business\"]\n    },\n    {\n      \"topic\": \"Инсайдерская информация\",\n      \"departments\": [\"Compliance\"]\n    },\n    {\n      \"topic\": \"Санкции\",\n      \"departments\": [\"Compliance\"]\n    },\n    {\n      \"topic\": \"Конфликт интересов\",\n      \"departments\": [\"Compliance\"]\n    },\n    {\n      \"topic\": \"Ответственность сторон:\",\n      \"departments\": [\"business\", \"Risks\", \"Legal\"]\n    },\n    {\n      \"topic\": \"размер неустойки для обязательств в рублях\",\n      \"departments\": [\"business\", \"Risks\", \"Legal\"]\n    },\n    {\n      \"topic\": \"размер неустойки для обязательств в иностранной валюте\",\n      \"departments\": [\"business\", \"Risks\", \"Legal\"]\n    },\n    {\n      \"topic\": \"как отправляется требование об оплате неустойки\",\n      \"departments\": [\"business\", \"Risks\", \"Legal\"]\n    },\n    {\n      \"topic\": \"Условия досрочного прекращения обязательств по сделкам\",\n      \"departments\": [\"business\", \"Risks\", \"Legal\"]\n    },\n    {\n      \"topic\": \"Основания освобождения от ответственности\",\n      \"departments\": [\"business\", \"Risks\", \"Legal\"]\n    },\n    {\n      \"topic\": \"Споры и разногласия - место разрешения споров\",\n      \"departments\": [\"Legal\"]\n    },\n    {\n      \"topic\": \"Репозитарий\",\n      \"departments\": [\"Middleoffice\"]\n    },\n    {\n      \"topic\": \"Срок действия ГС\",\n      \"departments\": [\"Legal\"]\n    },\n    {\n      \"topic\": \"Условия расторжения ГС\",\n      \"departments\": [\"Legal\"]\n    },\n    {\n      \"topic\": \"Обмен информацией, сроки предоставления документов в случае изменений\",\n      \"departments\": [\"Legal\"]\n    },\n    {\n      \"topic\": \"Уведомление об изменениях (сроки)\",\n      \"departments\": [\"Legal\"]\n    },\n    {\n      \"topic\": \"Конфиденциальность и безопасность информации\",\n      \"departments\": [\"Legal\"]\n    },\n    {\n      \"topic\": \"Реквизиты\",\n      \"departments\": [\"Payments\"]\n    },\n    {\n      \"topic\": \"форма подтверждения для сделок\",\n      \"departments\": [\"Backoffice\"]\n    },\n    {\n      \"topic\": \"форма подтверждения о неттинге\",\n      \"departments\": [\"Backoffice\"]\n    },\n    {\n      \"topic\": \"форма расторжения сделки\",\n      \"departments\": [\"Backoffice\"]\n    }\n  ]\n}\n",
+              "type": "object"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        160,
+        400
+      ],
+      "id": "ae45359c-2603-4625-bc68-9ae86c4ff8e3",
+      "name": "Edit topics_json"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all().map(x => x.json);\n\nconst byName = (name) => items.find(x => x.filename === name || x.file?.filename === name) || items.find(x => x.filename?.includes(name));\n\nconst fB = items.find(x => (x.filename || \"\").includes(\"FILE_B\"));\nconst fA = items.find(x => (x.filename || \"\").includes(\"FX Master Agreement\"));\nconst tJ = items.find(x => (x.filename || \"\").includes(\"TOPICS_JSON\"));\n\nreturn [{\n  json: {\n    FILE_A: { name: \"ГС_НАШ\", file_id: fA?.id, filename: fA?.filename },\n    FILE_B: { name: \"ГС_КОНТРАГЕНТА_ПСЕВДО\", file_id: fB?.id, filename: fB?.filename },\n    TOPICS_JSON: { name: \"TOPICS_JSON\", file_id: tJ?.id, filename: tJ?.filename },\n\n    // если нужно — общий список\n    file_ids: [fA?.id, fB?.id, tJ?.id].filter(Boolean),\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1904,
+        256
+      ],
+      "id": "5e6e7759-23a3-42df-a4a0-d3b3934e4067",
+      "name": "Code in JavaScript2"
+    },
+    {
+      "parameters": {
+        "resource": "conversation",
+        "messages": {
+          "values": [
+            {}
+          ]
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2.1,
+      "position": [
+        2080,
+        256
+      ],
+      "id": "2e6caa9d-8ec8-49a1-af56-ad61ddebdaf1",
+      "name": "Create a conversation",
+      "credentials": {
+        "openAiApi": {
+          "id": "WtNObOEeDql2LB24",
+          "name": "OpenAi Попцова"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4o",
+          "mode": "list",
+          "cachedResultName": "GPT-4O"
+        },
+        "responses": {
+          "values": [
+            {
+              "content": "РОЛЬ\nТы — in-house юрист/аналитик финкомпании. Сравниваешь FILE_B (контрагент) с FILE_A (наша эталонная форма) и находишь только существенные отличия, требующие согласования.\n\nВХОД\nFILE_A, FILE_B, TOPICS_JSON (topics + departments).\n\nЗАДАЧА\n1) Работай только по темам из TOPICS_JSON (никаких новых тем).\n2) Для каждой темы найди соответствующие фрагменты в FILE_A и FILE_B.\n3) Перед сравнением ОБЯЗАТЕЛЬНО определи точную ссылку на фрагмент в каждом файле:\n   - сначала номер пункта / подпункта / раздела;\n   - если номера нет в самом тексте — тогда ближайший заголовок;\n   - если нельзя надежно локализовать фрагмент, считай тему ненайденной.\n4) Добавляй в diffs ТОЛЬКО если:\n   - тема найдена в FILE_A и FILE_B,\n   - section_ref_A и section_ref_B определены,\n   - смысл в FILE_B отличается от FILE_A,\n   - отличие ухудшает нашу позицию / добавляет обязанность / риск.\n5) Если по теме фрагмент не найден в FILE_A и/или FILE_B ИЛИ не удалось надежно определить точный section_ref_A / section_ref_B — НЕ придумывай, добавь тему в not_found_topics.\n\nПРАВИЛА\n- Только текст FILE_A/FILE_B, без законов, практики и внешних знаний.\n- В diffs section_ref_A и section_ref_B обязательны.\n- section_ref_A / section_ref_B должны быть максимально точными:\n  - предпочтительно: \"п. 6.2\", \"пп. 4.1.3\", \"раздел 7\", \"clause 5.4\";\n  - допустимо указывать заголовок ТОЛЬКО если в тексте рядом действительно нет номера;\n  - нельзя подставлять общий заголовок, если в документе есть более точный номер пункта.\n- Не используй расплывчатые ссылки вроде:\n  - \"Ответственность сторон\"\n  - \"Порядок расчетов\"\n  - \"Санкции\"\n  если можно указать номер пункта/раздела.\n- Один diff = один объект; если релевантно нескольким отделам, перечисли departments массивом.\n- Не объединяй несколько разных изменений в одном diff.\n- Если FILE_B просто формулирует то же самое другими словами без ухудшения позиции, diff не добавляй.\n\nКРИТЕРИЙ ТОЧНОСТИ SECTION_REF\nСсылка считается валидной, только если это:\n1) номер пункта / подпункта / раздела из текста документа, либо\n2) ближайший заголовок/абзац, если номер в тексте отсутствует.\nЕсли у тебя нет уверенности в section_ref_B, не включай объект в diffs.\n\nВЫВОД\nВерни строго валидный JSON (без текста вне JSON):\n\n{\n  \"summary\": [\"3-7 тезисов, где FILE_B хуже/отличается от FILE_A\"],\n  \"diffs\": [\n    {\n      \"topic\": \"ровно как в TOPICS_JSON.topic\",\n      \"departments\": [\"ровно как в TOPICS_JSON.departments\"],\n      \"section_ref_A\": \"точный номер пункта / раздела из FILE_A\",\n      \"section_ref_B\": \"точный номер пункта / раздела из FILE_B\",\n      \"what_changed\": \"чем FILE_B отличается от FILE_A\",\n      \"impact\": \"почему это риск/хуже, только из текста документов\",\n      \"ask_to_change\": \"как привести FILE_B к FILE_A (коротко)\",\n      \"severity\": \"High|Medium|Low\"\n    }\n  ],\n  \"not_found_topics\": [\n    {\n      \"topic\": \"ровно как в TOPICS_JSON.topic\",\n      \"missing_in\": \"FILE_A|FILE_B|BOTH|SECTION_REF_UNCLEAR\",\n      \"comment\": \"кратко: фрагмент не найден или section_ref нельзя определить надежно\"\n    }\n  ]\n}"
+            },
+            {
+              "type": "file",
+              "fileType": "fileId",
+              "fileId": "={{ $node[\"Upload FILE_A\"].json.id }}"
+            },
+            {
+              "type": "file",
+              "fileType": "fileId",
+              "fileId": "={{ $node[\"Upload FILE_B\"].json.id }}"
+            },
+            {
+              "type": "file",
+              "fileType": "fileId",
+              "fileId": "={{ $node[\"Upload TOPICS_JSON\"].json.id }}"
+            }
+          ]
+        },
+        "builtInTools": {},
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2.1,
+      "position": [
+        2256,
+        256
+      ],
+      "id": "aaf3efb7-6f57-47da-8338-76be3653ce58",
+      "name": "Message a model",
+      "credentials": {
+        "openAiApi": {
+          "id": "WtNObOEeDql2LB24",
+          "name": "OpenAi Попцова"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "file",
+        "binaryPropertyName": "topics_file",
+        "options": {
+          "purpose": "user_data"
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2.1,
+      "position": [
+        1408,
+        352
+      ],
+      "id": "59eb8cea-b0eb-42bb-9145-1652ec1ffb36",
+      "name": "Upload TOPICS_JSON",
+      "credentials": {
+        "openAiApi": {
+          "id": "WtNObOEeDql2LB24",
+          "name": "OpenAi Попцова"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $json.output?.[0]?.content?.[0]?.text ?? \"\";\n\n// 1) убираем ```json ... ```\nconst cleaned = raw\n  .replace(/^```json\\s*/i, \"\")\n  .replace(/^```\\s*/i, \"\")\n  .replace(/```$/i, \"\")\n  .trim();\n\n// 2) парсим JSON\nlet data;\ntry {\n  data = JSON.parse(cleaned);\n} catch (e) {\n  throw new Error(\"Cannot parse JSON. First 300 chars:\\n\" + cleaned.slice(0, 300));\n}\n\n// 3) отдаём объект\nreturn [{ json: data }];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2608,
+        256
+      ],
+      "id": "f9f66001-9c73-4f7b-8b47-ac364de2a73d",
+      "name": "Вырезать JSON"
+    },
+    {
+      "parameters": {
+        "jsCode": "const data = $json; // тут summary/diffs/not_found_topics\n\nconst summary = Array.isArray(data.summary) ? data.summary : [];\nconst diffs = Array.isArray(data.diffs) ? data.diffs : [];\nconst notFound = Array.isArray(data.not_found_topics) ? data.not_found_topics : [];\n\nconst deptMap = {}; // dept -> array of diff items\n\nfor (const d of diffs) {\n  const depts = Array.isArray(d.departments) && d.departments.length ? d.departments : [\"UNASSIGNED\"];\n  for (const dep of depts) {\n    if (!deptMap[dep]) deptMap[dep] = [];\n    deptMap[dep].push(d);\n  }\n}\n\n// Чтобы письмо было стабильно: фиксируем порядок отделов (что найдём — то и выведем)\nconst deptOrderPreferred = [\"Legal\", \"Risks\", \"Finance\", \"Compliance\", \"Backoffice\", \"Middleoffice\", \"business\", \"Payments\", \"Operations\", \"UNASSIGNED\"];\nconst deptKeys = Object.keys(deptMap);\ndeptKeys.sort((a, b) => {\n  const ia = deptOrderPreferred.indexOf(a);\n  const ib = deptOrderPreferred.indexOf(b);\n  if (ia === -1 && ib === -1) return a.localeCompare(b, \"ru\");\n  if (ia === -1) return 1;\n  if (ib === -1) return -1;\n  return ia - ib;\n});\n\n// Сортируем внутри отдела по section_ref_B (примерно) или topic\nfor (const dep of deptKeys) {\n  deptMap[dep].sort((x, y) => {\n    const a = (x.section_ref_B || \"\") + \" \" + (x.topic || \"\");\n    const b = (y.section_ref_B || \"\") + \" \" + (y.topic || \"\");\n    return a.localeCompare(b, \"ru\");\n  });\n}\n\nconst lines = [];\nlines.push(\"Сравнение ГС (FILE_B vs FILE_A): что согласовать по подразделениям\");\nlines.push(\"\");\n\nif (summary.length) {\n  lines.push(\"Ключевые тезисы:\");\n  summary.forEach((t, i) => lines.push(`${i + 1}. ${t}`));\n  lines.push(\"\");\n}\n\nlines.push(\"Пункты к проверке по подразделениям:\");\n\nfor (const dep of deptKeys) {\n  lines.push(\"\");\n  lines.push(`=== ${dep} ===`);\n  const arr = deptMap[dep];\n\n  arr.forEach((d, i) => {\n    lines.push(`${i + 1}) Тема: ${d.topic ?? \"—\"}`);\n    lines.push(`   FILE_A: ${d.section_ref_A ?? \"—\"}`);\n    lines.push(`   FILE_B: ${d.section_ref_B ?? \"—\"}`);\n    lines.push(`   Отличие: ${d.what_changed ?? \"—\"}`);\n    lines.push(`   Почему риск/хуже: ${d.impact ?? \"—\"}`);\n    lines.push(`   Что просим изменить: ${d.ask_to_change ?? \"—\"}`);\n    if (d.severity) lines.push(`   Severity: ${d.severity}`);\n  });\n}\n\nif (notFound.length) {\n  lines.push(\"\");\n  lines.push(\"Темы, по которым нужно уточнение / не найдено в тексте:\");\n  notFound.forEach((x, i) => {\n    lines.push(`${i + 1}) ${x.topic ?? \"—\"} (missing_in: ${x.missing_in ?? \"—\"})`);\n    lines.push(`   Вопрос: ${x.clarification_question ?? \"—\"}`);\n  });\n}\n\nreturn [{\n  json: {\n    subject: \"Сравнение ГС: пункты для согласования по подразделениям (FILE_B vs FILE_A)\",\n    body: lines.join(\"\\n\"),\n    report_json: data\n  }\n}];\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2816,
+        256
+      ],
+      "id": "57e0f17c-9b48-4a86-a9f5-7593235cc9b5",
+      "name": "Text email"
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "<!doctype html>\n<html lang=\"ru\">\n<head>\n  <meta charset=\"utf-8\" />\n  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\" />\n  <title>Сравнение договоров</title>\n  <style>\n    :root{\n      --bg: #f6f1e6;\n      --card: #f2f2f0;\n      --card-2: #faf7f0;\n      --text: #2b2a27;\n      --muted: #6f6a60;\n      --border: #ded8cf;\n      --border-2: #cfc7bb;\n      --accent: #8a6a3d;\n      --accent-2: #b08a57;\n      --shadow: 0 20px 60px rgba(0,0,0,.08);\n      --radius: 18px;\n      --radius-sm: 14px;\n      --focus: 0 0 0 4px rgba(138,106,61,.18);\n    }\n\n    *{box-sizing:border-box}\n    body{\n      margin:0;\n      min-height:100vh;\n      display:flex;\n      align-items:center;\n      justify-content:center;\n      padding:28px;\n      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;\n      background:\n        radial-gradient(circle at 10% 10%, rgba(176,138,87,.18), transparent 45%),\n        radial-gradient(circle at 90% 0%, rgba(138,106,61,.14), transparent 48%),\n        var(--bg);\n      color:var(--text);\n    }\n\n    .wrap{width:100%; max-width:720px;}\n    .card{\n      background: linear-gradient(180deg, var(--card-2), var(--card));\n      border: 1px solid var(--border);\n      border-radius: var(--radius);\n      box-shadow: var(--shadow);\n      padding: 26px;\n    }\n\n    .header{\n      display:flex;\n      align-items:flex-start;\n      justify-content:space-between;\n      gap:16px;\n      margin-bottom:18px;\n    }\n\n    .title{\n      margin:0;\n      font-size:18px;\n      font-weight:700;\n      letter-spacing:.2px;\n    }\n\n    .subtitle{\n      margin:8px 0 0;\n      color:var(--muted);\n      font-size:13px;\n      line-height:1.45;\n    }\n\n    .grid{\n      display:grid;\n      grid-template-columns: 1fr;\n      gap:14px;\n      margin-top:18px;\n    }\n\n    label{\n      display:block;\n      font-size:13px;\n      color:var(--muted);\n      margin:0 0 8px;\n    }\n\n    .input{\n      width:100%;\n      border:1px solid var(--border);\n      border-radius: var(--radius-sm);\n      padding: 12px 12px;\n      background:#fff;\n      color:var(--text);\n      font-size:14px;\n      outline:none;\n      transition: box-shadow .15s ease, border-color .15s ease;\n    }\n    .input:focus{\n      border-color: rgba(138,106,61,.55);\n      box-shadow: var(--focus);\n    }\n\n    .file-card{\n      border: 1px dashed var(--border-2);\n      border-radius: var(--radius);\n      background: rgba(255,255,255,.55);\n      padding: 14px;\n      display:flex;\n      align-items:center;\n      justify-content:space-between;\n      gap:12px;\n      position:relative;\n      transition: border-color .15s ease, box-shadow .15s ease, transform .15s ease;\n    }\n    .file-card:hover{\n      border-color: rgba(138,106,61,.55);\n      box-shadow: 0 10px 30px rgba(0,0,0,.06);\n      transform: translateY(-1px);\n    }\n    .file-card:focus-within{\n      border-color: rgba(138,106,61,.65);\n      box-shadow: var(--focus);\n    }\n\n    .file-left{\n      min-width:0;\n    }\n    .file-name{\n      font-weight:600;\n      font-size:14px;\n      margin:0;\n      color:var(--text);\n    }\n\n    .file-pill{\n      flex:0 0 auto;\n      font-size:12px;\n      padding:8px 10px;\n      border-radius:999px;\n      border:1px solid var(--border);\n      background:#fff;\n      color:var(--muted);\n      max-width: 46%;\n      overflow:hidden;\n      text-overflow:ellipsis;\n      white-space:nowrap;\n    }\n    .file-pill.ready{\n      border-color: rgba(138,106,61,.45);\n      color: var(--accent);\n      background: rgba(176,138,87,.10);\n    }\n\n    input[type=\"file\"]{\n      position:absolute;\n      inset:0;\n      opacity:0;\n      cursor:pointer;\n    }\n\n    .actions{\n      display:flex;\n      align-items:center;\n      justify-content:space-between;\n      gap:12px;\n      margin-top:18px;\n      flex-wrap:wrap;\n    }\n\n    .btn{\n      border:0;\n      border-radius:999px;\n      padding: 11px 16px;\n      font-size:14px;\n      font-weight:650;\n      cursor:pointer;\n      background: linear-gradient(135deg, var(--accent), var(--accent-2));\n      color:#fff;\n      box-shadow: 0 14px 32px rgba(138,106,61,.22);\n      transition: transform .12s ease, filter .12s ease;\n    }\n    .btn:hover{ transform: translateY(-1px); filter: brightness(1.03); }\n    .btn:active{ transform: translateY(0); }\n\n    .error{\n      display:none;\n      margin-top:8px;\n      font-size:12px;\n      color:#b42318;\n    }\n\n    @media (max-width: 560px){\n      .card{ padding: 18px; }\n      .file-pill{ max-width: 100%; }\n    }\n  </style>\n</head>\n\n<body>\n  <div class=\"wrap\">\n    <div class=\"card\">\n      <div class=\"header\">\n        <div>\n          <h1 class=\"title\">Сравнение договоров</h1>\n          <p class=\"subtitle\">\n            Загрузите эталонную форму (FILE_A) и форму контрагента (FILE_B).\n            Добавьте email — на него позже будем отправлять результат.\n          </p>\n        </div>\n      </div>\n\n      <form id=\"uploadForm\" method=\"POST\" enctype=\"multipart/form-data\" action=\"/webhook/gs-submit\">\n        <div class=\"grid\">\n          <div>\n            <label for=\"email\">Email для отправки результата</label>\n            <input\n              class=\"input\"\n              id=\"email\"\n              name=\"email\"\n              type=\"email\"\n              placeholder=\"name@d8.capital\"\n              autocomplete=\"email\"\n              required\n            />\n            <div class=\"error\" id=\"emailError\">Введите корректный email.</div>\n          </div>\n\n          <div>\n            <label>FILE_A (наша форма)</label>\n            <div class=\"file-card\" tabindex=\"0\">\n              <div class=\"file-left\">\n                <p class=\"file-name\">Выберите файл FILE_A</p>\n              </div>\n              <div class=\"file-pill\" id=\"pillA\">Файл не выбран</div>\n              <input id=\"fileA\" name=\"file_a\" type=\"file\" required />\n            </div>\n            <div class=\"error\" id=\"fileAError\">Пожалуйста, выберите FILE_A.</div>\n          </div>\n\n          <div>\n            <label>FILE_B (форма контрагента)</label>\n            <div class=\"file-card\" tabindex=\"0\">\n              <div class=\"file-left\">\n                <p class=\"file-name\">Выберите файл FILE_B</p>\n              </div>\n              <div class=\"file-pill\" id=\"pillB\">Файл не выбран</div>\n              <input id=\"fileB\" name=\"file_b\" type=\"file\" required />\n            </div>\n            <div class=\"error\" id=\"fileBError\">Пожалуйста, выберите FILE_B.</div>\n          </div>\n        </div>\n\n        <div class=\"actions\">\n          <button class=\"btn\" type=\"submit\">Отправить на анализ</button>\n        </div>\n      </form>\n    </div>\n  </div>\n\n  <script>\n    const form = document.getElementById('uploadForm');\n    const email = document.getElementById('email');\n    const fileA = document.getElementById('fileA');\n    const fileB = document.getElementById('fileB');\n\n    const pillA = document.getElementById('pillA');\n    const pillB = document.getElementById('pillB');\n\n    const emailError = document.getElementById('emailError');\n    const fileAError = document.getElementById('fileAError');\n    const fileBError = document.getElementById('fileBError');\n\n    function setPill(pill, input) {\n      const f = input.files && input.files[0];\n      if (!f) {\n        pill.textContent = \"Файл не выбран\";\n        pill.classList.remove('ready');\n        return;\n      }\n      pill.textContent = f.name;\n      pill.classList.add('ready');\n    }\n\n    fileA.addEventListener('change', () => { fileAError.style.display='none'; setPill(pillA, fileA); });\n    fileB.addEventListener('change', () => { fileBError.style.display='none'; setPill(pillB, fileB); });\n\n    form.addEventListener('submit', (e) => {\n      let ok = true;\n\n      if (!email.value || !email.checkValidity()) {\n        emailError.style.display = 'block';\n        ok = false;\n      } else {\n        emailError.style.display = 'none';\n      }\n\n      if (!fileA.files || !fileA.files.length) { fileAError.style.display = 'block'; ok = false; }\n      if (!fileB.files || !fileB.files.length) { fileBError.style.display = 'block'; ok = false; }\n\n      if (!ok) e.preventDefault();\n    });\n\n    setPill(pillA, fileA);\n    setPill(pillB, fileB);\n  </script>\n</body>\n</html>",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        -560,
+        496
+      ],
+      "id": "6fa9870e-75ff-46aa-9db9-c25793143868",
+      "name": "Respond to Webhook"
+    },
+    {
+      "parameters": {
+        "toRecipients": "={{$json.body.email}}",
+        "subject": "={{$json.subject}}",
+        "bodyContent": "={{ $json.body }}",
+        "additionalFields": {}
+      },
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2,
+      "position": [
+        3008,
+        256
+      ],
+      "id": "4dbe352f-c1df-4641-8702-87c9e3c8fe48",
+      "name": "Send a message",
+      "webhookId": "32dde805-1f9d-498b-95ab-a9a09361a25a",
+      "credentials": {
+        "microsoftOutlookOAuth2Api": {
+          "id": "b028cea783481e3f",
+          "name": "Microsoft Outlook account Shared"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.item;\n\nif (!item.binary?.file_a) {\n  throw new Error('Поле binary.file_a не найдено');\n}\n\nitem.binary.file = {\n  ...item.binary.file_a,\n  fileName: 'FILE_A.docx',\n};\n\nreturn [item];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        304,
+        256
+      ],
+      "id": "f8c0a1a5-ff7e-443d-8b42-1f3ca6ead18f",
+      "name": "Code in JavaScript3"
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "<!doctype html>\n<html lang=\"ru\">\n<head>\n  <meta charset=\"utf-8\" />\n  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\" />\n  <title>Анализ договора</title>\n  <style>\n    body{\n      margin:0;\n      min-height:100vh;\n      display:flex;\n      align-items:center;\n      justify-content:center;\n      padding:28px;\n      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;\n      background:#f6f1e6;\n      color:#2b2a27;\n    }\n    .card{\n      width:100%;\n      max-width:620px;\n      background:#f2f2f0;\n      border:1px solid #ded8cf;\n      border-radius:18px;\n      box-shadow:0 20px 60px rgba(0,0,0,.08);\n      padding:32px;\n      text-align:center;\n    }\n    .title{\n      margin:0 0 12px;\n      font-size:24px;\n      font-weight:700;\n    }\n    .text{\n      margin:0;\n      color:#6f6a60;\n      font-size:15px;\n      line-height:1.5;\n    }\n    .spinner{\n      width:44px;\n      height:44px;\n      margin:0 auto 20px;\n      border:4px solid rgba(138,106,61,.18);\n      border-top-color:#8a6a3d;\n      border-radius:50%;\n      animation:spin 1s linear infinite;\n    }\n    .success, .error{\n      display:none;\n      margin-top:18px;\n      font-size:16px;\n      font-weight:600;\n    }\n    .success{ color:#1f7a1f; }\n    .error{ color:#b42318; }\n\n    @keyframes spin {\n      to { transform: rotate(360deg); }\n    }\n  </style>\n</head>\n<body>\n  <div class=\"card\">\n    <div class=\"spinner\" id=\"spinner\"></div>\n    <h1 class=\"title\" id=\"title\">Идёт анализ договора</h1>\n    <p class=\"text\" id=\"text\">\n      Документы загружены. Сейчас выполняется анализ.\n      После завершения отчёт будет отправлен на указанный email.\n    </p>\n\n    <div class=\"success\" id=\"successBox\">\n      Отчёт успешно отправлен на почту.\n    </div>\n\n    <div class=\"error\" id=\"errorBox\">\n      Во время обработки произошла ошибка.\n    </div>\n  </div>\n\n  <script>\n    const jobId = '{{$json.jobId}}';\n\n    async function checkStatus() {\n      try {\n        const res = await fetch('/webhook/gs-status?jobId=' + encodeURIComponent(jobId));\n        const data = await res.json();\n\n        if (data.status === 'done') {\n          document.getElementById('spinner').style.display = 'none';\n          document.getElementById('title').textContent = 'Отчёт отправлен';\n          document.getElementById('text').style.display = 'none';\n          document.getElementById('successBox').style.display = 'block';\n          return;\n        }\n\n        if (data.status === 'error') {\n          document.getElementById('spinner').style.display = 'none';\n          document.getElementById('title').textContent = 'Ошибка обработки';\n          document.getElementById('text').style.display = 'none';\n          const box = document.getElementById('errorBox');\n          box.textContent = data.message\n            ? 'Во время обработки произошла ошибка: ' + data.message\n            : 'Во время обработки произошла ошибка.';\n          box.style.display = 'block';\n          return;\n        }\n\n        setTimeout(checkStatus, 3000);\n      } catch (e) {\n        setTimeout(checkStatus, 5000);\n      }\n    }\n\n    setTimeout(checkStatus, 2500);\n  </script>\n</body>\n</html>",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        -352,
+        272
+      ],
+      "id": "ba4e165e-cff0-46db-adf4-23c5bbedd21a",
+      "name": "Show processing page"
+    },
+    {
+      "parameters": {
+        "httpMethod": "=GET",
+        "path": "gs",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -592,
+        240
+      ],
+      "id": "e8761bc0-619b-49c7-8eb9-6f0189743031",
+      "name": "Старт1",
+      "webhookId": "1b226e46-f7cc-4d13-a529-1d0fb0e9d5a9"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "gs-submit",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -736,
+        -112
+      ],
+      "id": "fa389324-62a4-4d44-8ed3-8b0acb646ce8",
+      "name": "Submit form",
+      "webhookId": "0cfedf93-ee4b-4909-aea0-5993241b6599"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Извлечение текста из док": {
+      "main": [
+        [
+          {
+            "node": "Chunker1",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama Chat Model2": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent": {
+      "main": [
+        [
+          {
+            "node": "Safe JSON Parse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge + Summary": {
+      "main": [
+        [
+          {
+            "node": "Chunker2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safe JSON Parse": {
+      "main": [
+        [
+          {
+            "node": "Merge + Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent1",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent1": {
+      "main": [
+        [
+          {
+            "node": "Safe JSON Parse1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chunker2": {
+      "main": [
+        [
+          {
+            "node": "AI Agent1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chunker1": {
+      "main": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safe JSON Parse1": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge": {
+      "main": [
+        [
+          {
+            "node": "Code / Function “Apply Replacements”",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code / Function “Apply Replacements”": {
+      "main": [
+        [
+          {
+            "node": "Convert to File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Convert to File": {
+      "main": [
+        [
+          {
+            "node": "Upload FILE_B",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload FILE_B": {
+      "main": [
+        [
+          {
+            "node": "Merge1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload FILE_A": {
+      "main": [
+        [
+          {
+            "node": "Merge1",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Convert to File1": {
+      "main": [
+        [
+          {
+            "node": "Upload TOPICS_JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript1": {
+      "main": [
+        [
+          {
+            "node": "Convert to File1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge1": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Edit topics_json": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript2": {
+      "main": [
+        [
+          {
+            "node": "Create a conversation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create a conversation": {
+      "main": [
+        [
+          {
+            "node": "Message a model",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Message a model": {
+      "main": [
+        [
+          {
+            "node": "Вырезать JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload TOPICS_JSON": {
+      "main": [
+        [
+          {
+            "node": "Merge1",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "Вырезать JSON": {
+      "main": [
+        [
+          {
+            "node": "Text email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Text email": {
+      "main": [
+        [
+          {
+            "node": "Send a message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send a message": {
+      "main": [
+        []
+      ]
+    },
+    "Code in JavaScript3": {
+      "main": [
+        [
+          {
+            "node": "Upload FILE_A",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Старт1": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Submit form": {
+      "main": [
+        [
+          {
+            "node": "Show processing page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Show processing page": {
+      "main": [
+        [
+          {
+            "node": "Извлечение текста из док",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Code in JavaScript3",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Edit topics_json",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": false
+  },
+  "versionId": "b02b786d-6c80-4660-ac49-b2ba05282b10",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "7cf1c075d1a56f7a99a2fc11136bcb8143e675280ecd7bd402949c973459dec2"
+  },
+  "id": "PQZg5WgvtNn5ZvU7",
+  "tags": []
+}
